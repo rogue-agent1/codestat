@@ -1,135 +1,193 @@
 #!/usr/bin/env python3
-"""codestat - Codebase statistics and health metrics.
+"""codestat - Source code statistics and complexity metrics.
 
-One file. Zero deps. Know your codebase.
-
-Usage:
-  codestat.py .                       → full codebase report
-  codestat.py . --json                → JSON output
-  codestat.py . --top 20              → top 20 largest files
-  codestat.py . --ext .py             → filter by extension
+Count lines, measure complexity, analyze languages. Zero dependencies.
 """
 
 import argparse
-import json
 import os
 import re
 import sys
+from collections import defaultdict
 
-SKIP_DIRS = {".git", "__pycache__", "node_modules", ".venv", "venv", "dist",
-             "build", ".tox", ".mypy_cache", ".pytest_cache", ".eggs", "target"}
 
 LANG_MAP = {
-    ".py": "Python", ".js": "JavaScript", ".ts": "TypeScript", ".jsx": "React",
-    ".tsx": "React TS", ".go": "Go", ".rs": "Rust", ".rb": "Ruby", ".java": "Java",
-    ".c": "C", ".cpp": "C++", ".h": "C Header", ".cs": "C#", ".swift": "Swift",
-    ".kt": "Kotlin", ".php": "PHP", ".lua": "Lua", ".sh": "Shell", ".bash": "Shell",
+    ".py": "Python", ".js": "JavaScript", ".ts": "TypeScript", ".jsx": "JSX",
+    ".tsx": "TSX", ".rb": "Ruby", ".go": "Go", ".rs": "Rust", ".c": "C",
+    ".h": "C Header", ".cpp": "C++", ".java": "Java", ".kt": "Kotlin",
+    ".swift": "Swift", ".cs": "C#", ".php": "PHP", ".sh": "Shell",
+    ".bash": "Bash", ".zsh": "Zsh", ".lua": "Lua", ".r": "R",
     ".sql": "SQL", ".html": "HTML", ".css": "CSS", ".scss": "SCSS",
     ".md": "Markdown", ".json": "JSON", ".yaml": "YAML", ".yml": "YAML",
-    ".toml": "TOML", ".xml": "XML", ".r": "R", ".m": "Objective-C",
+    ".toml": "TOML", ".xml": "XML", ".zig": "Zig", ".nim": "Nim",
+    ".ex": "Elixir", ".erl": "Erlang", ".hs": "Haskell", ".ml": "OCaml",
+    ".dart": "Dart", ".vue": "Vue", ".svelte": "Svelte",
 }
 
+COMMENT_SINGLE = {
+    "Python": "#", "Ruby": "#", "Shell": "#", "Bash": "#", "Zsh": "#",
+    "R": "#", "YAML": "#", "TOML": "#", "Elixir": "#", "Nim": "#",
+}
 
-def scan(path: str, ext_filter: str = None) -> dict:
-    stats = {"files": 0, "dirs": 0, "lines": 0, "bytes": 0, "blank": 0,
-             "comment": 0, "code": 0, "by_lang": {}, "largest": [], "by_dir": {}}
+SKIP_DIRS = {".git", "node_modules", "__pycache__", ".venv", "venv", "dist", "build", ".next"}
 
-    for root, dirs, files in os.walk(path):
-        dirs[:] = [d for d in dirs if d not in SKIP_DIRS]
-        stats["dirs"] += len(dirs)
-        rel_root = os.path.relpath(root, path)
+
+def classify(path):
+    ext = os.path.splitext(path)[1].lower()
+    return LANG_MAP.get(ext)
+
+
+def count_file(path):
+    try:
+        with open(path, "r", errors="ignore") as f:
+            lines = f.readlines()
+    except OSError:
+        return None
+    total = len(lines)
+    blank = sum(1 for l in lines if not l.strip())
+    code = total - blank
+    return {"total": total, "code": code, "blank": blank, "path": path}
+
+
+def cyclomatic(path):
+    """Estimate cyclomatic complexity for Python/JS files."""
+    try:
+        text = open(path, "r", errors="ignore").read()
+    except OSError:
+        return []
+    ext = os.path.splitext(path)[1]
+    if ext == ".py":
+        pattern = r'^\s*def\s+(\w+)'
+        branch = r'\b(if|elif|for|while|except|and|or)\b'
+    elif ext in (".js", ".ts", ".jsx", ".tsx"):
+        pattern = r'(?:function\s+(\w+)|(\w+)\s*[=:]\s*(?:async\s+)?(?:function|\([^)]*\)\s*=>))'
+        branch = r'\b(if|else if|for|while|catch|&&|\|\||\?)\b'
+    else:
+        return []
+
+    functions = []
+    current_func = None
+    current_lines = []
+    indent = 0
+
+    for line in text.split("\n"):
+        m = re.search(pattern, line)
+        if m:
+            if current_func:
+                cc = 1 + len(re.findall(branch, "\n".join(current_lines)))
+                functions.append({"name": current_func, "complexity": cc})
+            current_func = m.group(1) or (m.group(2) if m.lastindex >= 2 else "anonymous")
+            current_lines = [line]
+        elif current_func:
+            current_lines.append(line)
+
+    if current_func:
+        cc = 1 + len(re.findall(branch, "\n".join(current_lines)))
+        functions.append({"name": current_func, "complexity": cc})
+
+    return functions
+
+
+def scan(path, max_depth=None):
+    results = defaultdict(lambda: {"files": 0, "total": 0, "code": 0, "blank": 0})
+    all_files = []
+    root_depth = path.rstrip(os.sep).count(os.sep)
+
+    for dirpath, dirs, files in os.walk(path):
+        depth = dirpath.rstrip(os.sep).count(os.sep) - root_depth
+        if max_depth and depth >= max_depth:
+            dirs.clear()
+            continue
+        dirs[:] = [d for d in dirs if d not in SKIP_DIRS and not d.startswith(".")]
 
         for f in files:
-            ext = os.path.splitext(f)[1].lower()
-            if ext_filter and ext != ext_filter:
+            full = os.path.join(dirpath, f)
+            lang = classify(f)
+            if not lang:
                 continue
+            stats = count_file(full)
+            if not stats:
+                continue
+            results[lang]["files"] += 1
+            results[lang]["total"] += stats["total"]
+            results[lang]["code"] += stats["code"]
+            results[lang]["blank"] += stats["blank"]
+            all_files.append((lang, stats))
 
+    return dict(results), all_files
+
+
+def cmd_count(args):
+    results, _ = scan(args.path or ".", args.depth)
+    if not results:
+        print("No source files found.")
+        return
+
+    print(f"{'Language':<15} {'Files':>6} {'Code':>8} {'Blank':>7} {'Total':>8}")
+    print("-" * 50)
+    totals = {"files": 0, "code": 0, "blank": 0, "total": 0}
+    for lang, stats in sorted(results.items(), key=lambda x: -x[1]["code"]):
+        print(f"{lang:<15} {stats['files']:>6} {stats['code']:>8} {stats['blank']:>7} {stats['total']:>8}")
+        for k in totals:
+            totals[k] += stats[k]
+    print("-" * 50)
+    print(f"{'TOTAL':<15} {totals['files']:>6} {totals['code']:>8} {totals['blank']:>7} {totals['total']:>8}")
+
+
+def cmd_complexity(args):
+    path = args.path or "."
+    all_funcs = []
+    for root, dirs, files in os.walk(path):
+        dirs[:] = [d for d in dirs if d not in SKIP_DIRS]
+        for f in files:
             full = os.path.join(root, f)
-            try:
-                size = os.path.getsize(full)
-            except OSError:
-                continue
+            if classify(f) in ("Python", "JavaScript", "TypeScript"):
+                funcs = cyclomatic(full)
+                for func in funcs:
+                    func["file"] = os.path.relpath(full, path)
+                all_funcs.extend(funcs)
 
-            stats["files"] += 1
-            stats["bytes"] += size
-
-            lang = LANG_MAP.get(ext, ext or "other")
-            if lang not in stats["by_lang"]:
-                stats["by_lang"][lang] = {"files": 0, "lines": 0, "code": 0, "blank": 0}
-
-            stats["by_lang"][lang]["files"] += 1
-
-            # Count lines
-            try:
-                with open(full, errors="ignore") as fh:
-                    file_lines = 0
-                    file_code = 0
-                    file_blank = 0
-                    for line in fh:
-                        file_lines += 1
-                        stripped = line.strip()
-                        if not stripped:
-                            file_blank += 1
-                        elif stripped.startswith("#") or stripped.startswith("//") or stripped.startswith("--"):
-                            stats["comment"] += 1
-                        else:
-                            file_code += 1
-                    stats["lines"] += file_lines
-                    stats["blank"] += file_blank
-                    stats["code"] += file_code
-                    stats["by_lang"][lang]["lines"] += file_lines
-                    stats["by_lang"][lang]["code"] += file_code
-                    stats["by_lang"][lang]["blank"] += file_blank
-
-                    rel = os.path.relpath(full, path)
-                    stats["largest"].append({"file": rel, "lines": file_lines, "bytes": size})
-            except (OSError, UnicodeDecodeError):
-                pass
-
-    stats["largest"].sort(key=lambda x: -x["lines"])
-    stats["largest"] = stats["largest"][:30]
-    return stats
+    all_funcs.sort(key=lambda x: -x["complexity"])
+    n = args.top or 20
+    print(f"{'CC':>4}  {'Function':<30}  File")
+    print("-" * 70)
+    for func in all_funcs[:n]:
+        risk = "🔴" if func["complexity"] > 10 else "🟡" if func["complexity"] > 5 else "🟢"
+        print(f"{func['complexity']:>4}  {func['name']:<30}  {func['file']}  {risk}")
 
 
-def print_report(stats: dict, top_n: int = 15):
-    print(f"\n  📊 Codebase Statistics")
-    print(f"  {'─' * 50}")
-    print(f"  Files:      {stats['files']:,}")
-    print(f"  Dirs:       {stats['dirs']:,}")
-    size_mb = stats['bytes'] / 1024 / 1024
-    print(f"  Size:       {size_mb:.1f} MB")
-    print(f"  Lines:      {stats['lines']:,}")
-    print(f"  Code:       {stats['code']:,}")
-    print(f"  Blank:      {stats['blank']:,}")
-    print(f"  Comments:   {stats['comment']:,}")
-
-    if stats["by_lang"]:
-        print(f"\n  By Language:")
-        print(f"  {'Language':15s} {'Files':>6s} {'Lines':>8s} {'Code':>8s}")
-        print(f"  {'─'*15} {'─'*6} {'─'*8} {'─'*8}")
-        sorted_langs = sorted(stats["by_lang"].items(), key=lambda x: -x[1]["lines"])
-        for lang, data in sorted_langs[:top_n]:
-            print(f"  {lang:15s} {data['files']:>6d} {data['lines']:>8,d} {data['code']:>8,d}")
-
-    if stats["largest"]:
-        print(f"\n  Largest Files:")
-        for f in stats["largest"][:10]:
-            print(f"  {f['lines']:>7,d} lines  {f['file']}")
+def cmd_top(args):
+    _, all_files = scan(args.path or ".", args.depth)
+    all_files.sort(key=lambda x: -x[1]["code"])
+    n = args.count or 20
+    print(f"{'Lines':>7}  {'Language':<12}  File")
+    print("-" * 60)
+    for lang, stats in all_files[:n]:
+        print(f"{stats['code']:>7}  {lang:<12}  {stats['path']}")
 
 
 def main():
-    p = argparse.ArgumentParser(description="Codebase statistics")
-    p.add_argument("path", default=".")
-    p.add_argument("--json", action="store_true")
-    p.add_argument("--top", type=int, default=15)
-    p.add_argument("--ext", help="Filter by extension")
-    args = p.parse_args()
+    p = argparse.ArgumentParser(description="Source code statistics")
+    sub = p.add_subparsers(dest="cmd")
 
-    stats = scan(args.path, args.ext)
-    if args.json:
-        print(json.dumps(stats, indent=2))
-    else:
-        print_report(stats, args.top)
+    cp = sub.add_parser("count", help="Count lines by language")
+    cp.add_argument("path", nargs="?", default=".")
+    cp.add_argument("-d", "--depth", type=int)
+
+    xp = sub.add_parser("complexity", help="Cyclomatic complexity")
+    xp.add_argument("path", nargs="?", default=".")
+    xp.add_argument("-n", "--top", type=int, default=20)
+
+    tp = sub.add_parser("top", help="Largest files")
+    tp.add_argument("path", nargs="?", default=".")
+    tp.add_argument("-n", "--count", type=int, default=20)
+    tp.add_argument("-d", "--depth", type=int)
+
+    args = p.parse_args()
+    if not args.cmd:
+        p.print_help()
+        sys.exit(1)
+    {"count": cmd_count, "complexity": cmd_complexity, "top": cmd_top}[args.cmd](args)
 
 
 if __name__ == "__main__":
